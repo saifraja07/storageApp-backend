@@ -2,8 +2,10 @@ import path from "node:path";
 import File from "../models/fileModel.js";
 import Directory from "../models/directoryModel.js";
 import User from "../models/userModel.js";
+import { moveDestinationSchema } from "../validators/moveSchema.js";
 import { renameFileSchema, uploadInitiateSchema } from "../validators/fileSchema.js";
 import { updateDirectorySize } from "../services/storageAccountingService.js";
+import { MOVE_RESULT, moveFileToDirectory } from "../services/moveService.js";
 import { deleteFiles } from "../services/deleteService.js";
 import { deleteR2File, createGetSignedUrl, createUploadSignedUrl, getR2FileMetaData } from "../services/cloudflareR2Service.js";
 
@@ -59,6 +61,42 @@ export const renameFile = async (req, res, next) => {
   return res.status(200).json({ message: "File Renamed." });
 };
 
+export const moveFile = async (req, res) => {
+  const { fileId } = req.params;
+  const { success, data, error } = moveDestinationSchema.safeParse(req.body ?? {});
+  if (!success) {
+    return res.status(400).json({ error: error.issues[0].message });
+  }
+  const destinationDirId = data.destinationDirId || req.user.rootDirId;
+
+  const [file, destination] = await Promise.all([
+    File.findOne({ _id: fileId, userId: req.user._id, isUploading: { $ne: true } })
+      .select("parentDirId size")
+      .lean(),
+    Directory.findOne({ _id: destinationDirId, userId: req.user._id })
+      .select("_id")
+      .lean(),
+  ]);
+  if (!file) {
+    return res.status(404).json({ error: "File not found!" });
+  }
+  if (!destination) {
+    return res.status(404).json({ error: "Destination folder not found or access denied!" });
+  }
+  if (String(file.parentDirId) === String(destination._id)) {
+    return res.status(400).json({ error: "File is already in this folder." });
+  }
+
+  const result = await moveFileToDirectory({ ...file, _id: fileId }, destination, req.user);
+  if (result === MOVE_RESULT.CONFLICT) {
+    return res.status(409).json({ error: "File was changed by another request. Please refresh and try again." });
+  }
+  if (result === MOVE_RESULT.FAILED) {
+    return res.status(500).json({ error: "Couldn't move file!" });
+  }
+  return res.status(200).json({ message: "File Moved." });
+};
+
 export const deleteFile = async (req, res, next) => {
   const { fileId } = req.params;
   const fileData = await File.findOne({
@@ -68,7 +106,7 @@ export const deleteFile = async (req, res, next) => {
   if (!fileData) {
     return res.status(404).json({ error: "File not found!" });
   }
-  
+
   await deleteFiles([fileData], req.user);
   return res.status(200).json({ message: "File Deleted Successfully" });
 };

@@ -102,6 +102,142 @@ describe("PATCH /files/:fileId (rename)", () => {
   });
 });
 
+describe("PATCH /files/:fileId/move", () => {
+  const sourceDirId = oid();
+  const destDirId = oid();
+
+  function setup({ file, destination, updated } = {}) {
+    const session = loginAs();
+    const doc = file === undefined ? { _id: VALID_ID, parentDirId: sourceDirId, size: 1000 } : file;
+    FileMock.findOne.mockReturnValue(query(doc));
+    DirectoryMock.findOne.mockReturnValue(
+      query(destination === undefined ? { _id: destDirId } : destination),
+    );
+    FileMock.findOneAndUpdate.mockReturnValue(query(updated === undefined ? doc : updated));
+    DirectoryMock.find.mockReturnValue(
+      query([
+        { _id: sourceDirId, path: [] },
+        { _id: destDirId, path: [] },
+      ]),
+    );
+    DirectoryMock.bulkWrite.mockResolvedValue({});
+    return session;
+  }
+
+  it("rejects invalid file ids", async () => {
+    const { cookie } = setup();
+    await request(app).patch("/files/nope/move").set("Cookie", cookie).send({}).expect(400);
+  });
+
+  it("rejects an invalid destination id", async () => {
+    const { cookie } = setup();
+    await request(app)
+      .patch(`/files/${VALID_ID}/move`)
+      .set("Cookie", cookie)
+      .send({ destinationDirId: "not-an-id" })
+      .expect(400);
+    expect(FileMock.findOneAndUpdate).not.toHaveBeenCalled();
+  });
+
+  it("only updates the parent and the affected folder sizes, never storage usage or R2", async () => {
+    const { cookie, user } = setup();
+
+    const res = await request(app)
+      .patch(`/files/${VALID_ID}/move`)
+      .set("Cookie", cookie)
+      .send({ destinationDirId: String(destDirId) })
+      .expect(200);
+
+    expect(res.body.message).toBeDefined();
+    expect(FileMock.findOne).toHaveBeenCalledWith({
+      _id: VALID_ID,
+      userId: user._id,
+      isUploading: { $ne: true },
+    });
+    expect(DirectoryMock.findOne).toHaveBeenCalledWith({ _id: String(destDirId), userId: user._id });
+    expect(FileMock.findOneAndUpdate).toHaveBeenCalledWith(
+      { _id: VALID_ID, userId: user._id, parentDirId: sourceDirId, isUploading: { $ne: true } },
+      { $set: { parentDirId: destDirId } },
+      { timestamps: false },
+    );
+    expect(DirectoryMock.bulkWrite).toHaveBeenCalledWith([
+      { updateMany: { filter: { _id: { $in: [sourceDirId] } }, update: { $inc: { size: -1000 } } } },
+      { updateMany: { filter: { _id: { $in: [destDirId] } }, update: { $inc: { size: 1000 } } } },
+    ]);
+    expect(UserMock.updateOne).not.toHaveBeenCalled();
+    expect(deleteR2File).not.toHaveBeenCalled();
+    expect(deleteR2Files).not.toHaveBeenCalled();
+  });
+
+  it("moves to the root directory when no destination is given", async () => {
+    const { cookie, user } = setup({ destination: { _id: undefined } });
+    DirectoryMock.findOne.mockReturnValue(query({ _id: oid() }));
+
+    await request(app).patch(`/files/${VALID_ID}/move`).set("Cookie", cookie).send({}).expect(200);
+
+    expect(DirectoryMock.findOne).toHaveBeenCalledWith({ _id: user.rootDirId, userId: user._id });
+  });
+
+  it("returns 400 when the file is already in the destination folder", async () => {
+    const { cookie } = setup({ destination: { _id: sourceDirId } });
+    await request(app)
+      .patch(`/files/${VALID_ID}/move`)
+      .set("Cookie", cookie)
+      .send({ destinationDirId: String(sourceDirId) })
+      .expect(400);
+    expect(FileMock.findOneAndUpdate).not.toHaveBeenCalled();
+  });
+
+  it("returns 404 for a source file that is not the caller's or is still uploading", async () => {
+    const { cookie } = setup({ file: null });
+    await request(app)
+      .patch(`/files/${VALID_ID}/move`)
+      .set("Cookie", cookie)
+      .send({ destinationDirId: String(destDirId) })
+      .expect(404);
+    expect(FileMock.findOneAndUpdate).not.toHaveBeenCalled();
+  });
+
+  it("returns 404 for a destination folder that is not the caller's", async () => {
+    const { cookie } = setup({ destination: null });
+    await request(app)
+      .patch(`/files/${VALID_ID}/move`)
+      .set("Cookie", cookie)
+      .send({ destinationDirId: String(destDirId) })
+      .expect(404);
+    expect(FileMock.findOneAndUpdate).not.toHaveBeenCalled();
+    expect(DirectoryMock.bulkWrite).not.toHaveBeenCalled();
+  });
+
+  it("returns 409 when another request moved the file first", async () => {
+    const { cookie } = setup({ updated: null });
+    await request(app)
+      .patch(`/files/${VALID_ID}/move`)
+      .set("Cookie", cookie)
+      .send({ destinationDirId: String(destDirId) })
+      .expect(409);
+    expect(DirectoryMock.bulkWrite).not.toHaveBeenCalled();
+  });
+
+  it("puts the file back and returns 500 when the folder sizes can't be updated", async () => {
+    const { cookie, user } = setup();
+    DirectoryMock.bulkWrite.mockRejectedValue(new Error("db down"));
+    FileMock.updateOne.mockResolvedValue({});
+
+    await request(app)
+      .patch(`/files/${VALID_ID}/move`)
+      .set("Cookie", cookie)
+      .send({ destinationDirId: String(destDirId) })
+      .expect(500);
+
+    expect(FileMock.updateOne).toHaveBeenCalledWith(
+      { _id: VALID_ID, userId: user._id, parentDirId: destDirId },
+      { $set: { parentDirId: sourceDirId } },
+      { timestamps: false },
+    );
+  });
+});
+
 describe("DELETE /files/:fileId", () => {
   it("returns 404 for a file that is not the caller's", async () => {
     const { cookie } = loginAs();

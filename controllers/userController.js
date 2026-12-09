@@ -12,6 +12,8 @@ import {
 } from "../services/cloudflareR2Service.js";
 import { updateProfileSchema } from "../validators/authSchema.js";
 import { deleteFiles, deleteDirectoryTree } from "../services/deleteService.js";
+import { MOVE_MESSAGES, moveItemsToDirectory } from "../services/moveService.js";
+import { bulkMoveSchema } from "../validators/moveSchema.js";
 import { cancelUserSubscriptions } from "../services/subscriptionCleanup.js";
 import { deleteUserSessions } from "../utils/sessionUtils.js";
 import { processProfileImage } from "../utils/processProfileImage.js";
@@ -214,5 +216,57 @@ export const bulkDeleteItems = async (req, res) => {
 
   return res.json({
     message: `${deletedCount} item(s) deleted`,
+  });
+};
+
+export const bulkMoveItems = async (req, res) => {
+  const user = req.user;
+  const { success, data, error } = bulkMoveSchema.safeParse(req.body ?? {});
+  if (!success) {
+    return res.status(400).json({ error: error.issues[0].message });
+  }
+  const { fileIds, directoryIds } = data;
+  const destinationDirId = data.destinationDirId || user.rootDirId;
+
+  if (directoryIds.some((id) => String(id) === String(user.rootDirId))) {
+    return res.status(403).json({ error: "The root folder cannot be moved." });
+  }
+
+  const [destination, files, directories] = await Promise.all([
+    Directory.findOne({ _id: destinationDirId, userId: user._id })
+      .select("_id path")
+      .lean(),
+    fileIds.length
+      ? File.find({ _id: { $in: fileIds }, userId: user._id, isUploading: { $ne: true } })
+        .select("_id parentDirId size")
+        .lean()
+      : [],
+    directoryIds.length
+      ? Directory.find({ _id: { $in: directoryIds }, userId: user._id })
+        .select("_id parentDirId size path")
+        .lean()
+      : [],
+  ]);
+  if (!destination) {
+    return res.status(404).json({ error: "Destination folder not found or access denied!" });
+  }
+
+  const requestedCount = fileIds.length + directoryIds.length;
+  const { movedCount, skipReasons } = await moveItemsToDirectory({
+    files,
+    directories,
+    destination,
+    user,
+  });
+
+  if (movedCount === 0) {
+    const notFound = requestedCount > files.length + directories.length;
+    const reason = skipReasons[0] ?? (notFound ? MOVE_MESSAGES.notFound : "Nothing to move.");
+    return res.status(400).json({ error: reason });
+  }
+  return res.json({
+    message: `${movedCount} item(s) moved`,
+    moved: movedCount,
+    skipped: requestedCount - movedCount,
   });
 };
