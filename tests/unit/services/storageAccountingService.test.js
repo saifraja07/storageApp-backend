@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { updateDirectorySize, releaseReservedStorage } from "../../../services/storageAccountingService.js";
+import { updateDirectorySize, moveDirectorySize, releaseReservedStorage } from "../../../services/storageAccountingService.js";
 import { UserMock, DirectoryMock } from "../../helpers/modelMocks.js";
 import { query } from "../../helpers/query.js";
 import { oid } from "../../helpers/fixtures.js";
@@ -74,5 +74,47 @@ describe("releaseReservedStorage", () => {
   it("does nothing when no file is an unfinished upload", async () => {
     await releaseReservedStorage(oid(), [{ size: 5, isUploading: false }]);
     expect(UserMock.updateOne).not.toHaveBeenCalled();
+  });
+});
+
+describe("moveDirectorySize", () => {
+  it("subtracts from the old branch and adds to the new one, skipping shared ancestors", async () => {
+    const [rootDirId, shared, from, to] = [oid(), oid(), oid(), oid()];
+    DirectoryMock.find.mockReturnValue(
+      query([
+        { _id: from, path: [shared] },
+        { _id: to, path: [shared] },
+      ]),
+    );
+
+    await moveDirectorySize(from, to, 300, rootDirId);
+
+    expect(DirectoryMock.bulkWrite).toHaveBeenCalledWith([
+      { updateMany: { filter: { _id: { $in: [from] } }, update: { $inc: { size: -300 } } } },
+      { updateMany: { filter: { _id: { $in: [to] } }, update: { $inc: { size: 300 } } } },
+    ]);
+    expect(UserMock.updateOne).not.toHaveBeenCalled();
+  });
+
+  it("only adds when moving out of the root into a subfolder", async () => {
+    const [rootDirId, to] = [oid(), oid()];
+    DirectoryMock.find.mockReturnValue(
+      query([
+        { _id: rootDirId, path: [] },
+        { _id: to, path: [] },
+      ]),
+    );
+
+    await moveDirectorySize(rootDirId, to, 50, rootDirId);
+
+    expect(DirectoryMock.bulkWrite).toHaveBeenCalledWith([
+      { updateMany: { filter: { _id: { $in: [to] } }, update: { $inc: { size: 50 } } } },
+    ]);
+  });
+
+  it("does nothing for empty files", async () => {
+    await moveDirectorySize(oid(), oid(), 0, oid());
+    expect(DirectoryMock.find).not.toHaveBeenCalled();
+    expect(DirectoryMock.bulkWrite).not.toHaveBeenCalled();
   });
 });

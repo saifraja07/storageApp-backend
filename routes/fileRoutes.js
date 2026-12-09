@@ -5,6 +5,7 @@ import { sanitizeInputs } from "../middleWares/sanitizeMiddleware.js";
 import {
   getFile,
   renameFile,
+  moveFile,
   deleteFile,
   uploadInitiate,
   uploadComplete,
@@ -26,6 +27,7 @@ router.post("/uploads/initiate", rateLimiter(60 * 1000, 30, "files-upload-initia
 router.post("/uploads/:uploadId/complete", rateLimiter(60 * 1000, 100, "files-upload-complete"), uploadComplete)
 router.post("/uploads/:uploadId/cancel", rateLimiter(60 * 1000, 50, "files-upload-cancel"), uploadCancel)
 router.patch("/:fileId", sanitizeInputs(["newFilename"]), renameFile);
+router.patch("/:fileId/move", rateLimiter(60 * 1000, 60, "files-move"), moveFile);
 router.delete("/:fileId", deleteFile);
 
 export default router;

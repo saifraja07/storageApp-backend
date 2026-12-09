@@ -507,3 +507,106 @@ describe("session cookie handling", () => {
       .expect(401);
   });
 });
+
+describe("POST /users/me/bulk-move", () => {
+  const sourceDirId = oid();
+  const destDirId = oid();
+  const post = (cookie, body) =>
+    request(app).post("/users/me/bulk-move").set("Cookie", cookie).send(body);
+
+  function setup({ files = [], directories = [], destination = { _id: destDirId, path: [] } } = {}) {
+    const session = loginAs();
+    DirectoryMock.findOne.mockReturnValue(query(destination));
+    FileMock.find.mockReturnValue(query(files));
+    // 1st call lists the folders to move, later calls feed moveDirectorySize.
+    DirectoryMock.find
+      .mockReturnValueOnce(query(directories))
+      .mockReturnValue(query([{ _id: sourceDirId, path: [] }, { _id: destDirId, path: [] }]));
+    FileMock.findOneAndUpdate.mockImplementation(() => query({}));
+    DirectoryMock.findOneAndUpdate.mockImplementation(() => query({}));
+    DirectoryMock.updateMany.mockResolvedValue({});
+    DirectoryMock.bulkWrite.mockResolvedValue({});
+    return session;
+  }
+
+  it("moves files and folders in one request without touching storage usage or R2", async () => {
+    const file = { _id: oid(), parentDirId: sourceDirId, size: 100 };
+    const folder = { _id: oid(), parentDirId: sourceDirId, size: 400, path: [] };
+    const { cookie, user } = setup({ files: [file], directories: [folder] });
+
+    const res = await post(cookie, {
+      fileIds: [String(file._id)],
+      directoryIds: [String(folder._id)],
+      destinationDirId: String(destDirId),
+    }).expect(200);
+
+    expect(res.body).toMatchObject({ moved: 2, skipped: 0 });
+    expect(FileMock.find).toHaveBeenCalledWith({
+      _id: { $in: [String(file._id)] },
+      userId: user._id,
+      isUploading: { $ne: true },
+    });
+    expect(DirectoryMock.findOneAndUpdate).toHaveBeenCalledWith(
+      { _id: folder._id, userId: user._id, parentDirId: sourceDirId },
+      { $set: { parentDirId: destDirId, path: [destDirId] } },
+      { timestamps: false },
+    );
+    expect(UserMock.updateOne).not.toHaveBeenCalled();
+    expect(deleteR2Files).not.toHaveBeenCalled();
+  });
+
+  it("moves to the root folder when no destination is given", async () => {
+    const { cookie, user } = setup({ files: [{ _id: oid(), parentDirId: sourceDirId, size: 1 }] });
+    DirectoryMock.findOne.mockReturnValue(query({ _id: user.rootDirId, path: [] }));
+    await post(cookie, { fileIds: [String(oid())] }).expect(200);
+    expect(DirectoryMock.findOne).toHaveBeenCalledWith({ _id: user.rootDirId, userId: user._id });
+  });
+
+  it("refuses to move the root folder", async () => {
+    const { cookie, user } = setup();
+    await post(cookie, { directoryIds: [String(user.rootDirId)] }).expect(403);
+    expect(DirectoryMock.findOneAndUpdate).not.toHaveBeenCalled();
+  });
+
+  it("returns 404 when the destination isn't the caller's", async () => {
+    const { cookie } = setup({ destination: null });
+    await post(cookie, { fileIds: [String(oid())], destinationDirId: String(destDirId) }).expect(404);
+    expect(FileMock.findOneAndUpdate).not.toHaveBeenCalled();
+  });
+
+  it("rejects moving a folder into itself or one of its subfolders", async () => {
+    const folder = { _id: oid(), parentDirId: sourceDirId, size: 5, path: [] };
+    const { cookie } = setup({
+      directories: [folder],
+      destination: { _id: destDirId, path: [folder._id] },
+    });
+    const res = await post(cookie, { directoryIds: [String(folder._id)], destinationDirId: String(destDirId) }).expect(400);
+    expect(res.body.error).toMatch(/itself/);
+    expect(DirectoryMock.findOneAndUpdate).not.toHaveBeenCalled();
+  });
+
+  it("returns 400 when everything is already in the destination", async () => {
+    const file = { _id: oid(), parentDirId: destDirId, size: 1 };
+    const { cookie } = setup({ files: [file] });
+    const res = await post(cookie, { fileIds: [String(file._id)], destinationDirId: String(destDirId) }).expect(400);
+    expect(res.body.error).toMatch(/already/i);
+  });
+
+  it("moves what it can and reports the rest as skipped", async () => {
+    const ok = { _id: oid(), parentDirId: sourceDirId, size: 1 };
+    const same = { _id: oid(), parentDirId: destDirId, size: 1 };
+    const { cookie } = setup({ files: [ok, same] });
+    const res = await post(cookie, {
+      fileIds: [String(ok._id), String(same._id)],
+      destinationDirId: String(destDirId),
+    }).expect(200);
+    expect(res.body).toMatchObject({ moved: 1, skipped: 1 });
+  });
+
+  it("rejects malformed bodies", async () => {
+    const { cookie } = setup();
+    await post(cookie, { fileIds: "abc" }).expect(400);
+    await post(cookie, { directoryIds: [{ $ne: null }] }).expect(400);
+    await post(cookie, { destinationDirId: "nope" }).expect(400);
+  });
+});
